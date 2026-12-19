@@ -65,3 +65,16 @@ def add_sweperf_arguments(parser: LocustArgumentParser) -> None:
         ),
         include_in_web_ui=True,
     )
+    parser.add_argument(
+        "--sweperf-episode-reset",
+        type=str,
+        default="recreate",
+        choices=["recreate", "revert"],
+        env_var="LOCUST_SWEPERF_EPISODE_RESET",
+        help=(
+            "How to reset an actor between episodes: 'recreate' deletes and "
+            "recreates the actor, and 'revert' calls RevertActor to reuse it "
+            "(requires --lifecycle-mode none, default: recreate)"
+        ),
+        include_in_web_ui=True,
+    )

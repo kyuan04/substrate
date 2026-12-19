@@ -49,14 +49,62 @@ func TestKnobsCodec(t *testing.T) {
 	if got := dynconfig.Get[knobs](h); got != want {
 		t.Errorf("decoded =\n %+v, want\n %+v", got, want)
 	}
+
+	for _, tc := range []struct {
+		name    string
+		payload string
+		want    knobs
+	}{
+		{
+			name:    "recreate with async",
+			payload: `{"sweperf_episode_reset": "recreate", "lifecycle_mode": "async", "resume_mode": "explicit"}`,
+			want: knobs{
+				EpisodeReset: episodeResetRecreate,
+				Lifecycle:    dynconfig.Lifecycle{LifecycleMode: dynconfig.LifecycleModeAsync, ResumeMode: dynconfig.ResumeModeExplicit},
+			},
+		},
+		{
+			name:    "revert with none",
+			payload: `{"sweperf_episode_reset": "revert", "lifecycle_mode": "none", "resume_mode": "explicit"}`,
+			want: knobs{
+				EpisodeReset: episodeResetRevert,
+				Lifecycle:    dynconfig.Lifecycle{LifecycleMode: dynconfig.LifecycleModeNone, ResumeMode: dynconfig.ResumeModeExplicit},
+			},
+		},
+		{
+			name:    "revert with none and default resume mode",
+			payload: `{"sweperf_episode_reset": "revert", "lifecycle_mode": "none"}`,
+			want: knobs{
+				EpisodeReset: episodeResetRevert,
+				Lifecycle:    dynconfig.Lifecycle{LifecycleMode: dynconfig.LifecycleModeNone},
+			},
+		},
+	} {
+		t.Run("valid/"+tc.name, func(t *testing.T) {
+			vh := dynconfig.NewHolder(knobsCodec)
+			if _, _, err := vh.Apply([]byte(tc.payload)); err != nil {
+				t.Fatalf("Apply(%s): %v", tc.payload, err)
+			}
+			if got := dynconfig.Get[knobs](vh); got != tc.want {
+				t.Errorf("decoded =\n %+v, want\n %+v", got, tc.want)
+			}
+		})
+	}
+
 	for name, payload := range map[string]string{
-		"negative total steps":    `{"sweperf_total_steps": -1}`,
-		"negative num cycles":     `{"sweperf_num_cycles": -1}`,
-		"negative poll interval":  `{"sweperf_poll_interval_ms": -1}`,
-		"max wait below min wait": `{"min_wait_time": 2, "max_wait_time": 1}`,
-		"lifecycle mode none":     `{"lifecycle_mode": "none"}`,
-		"unknown lifecycle mode":  `{"lifecycle_mode": "hibernate"}`,
-		"implicit resume mode":    `{"resume_mode": "implicit"}`,
+		"negative total steps":             `{"sweperf_total_steps": -1}`,
+		"negative num cycles":              `{"sweperf_num_cycles": -1}`,
+		"negative poll interval":           `{"sweperf_poll_interval_ms": -1}`,
+		"max wait below min wait":          `{"min_wait_time": 2, "max_wait_time": 1}`,
+		"lifecycle mode none":              `{"lifecycle_mode": "none"}`,
+		"recreate with lifecycle none":     `{"sweperf_episode_reset": "recreate", "lifecycle_mode": "none"}`,
+		"revert without lifecycle mode":    `{"sweperf_episode_reset": "revert"}`,
+		"revert with lifecycle mode async": `{"sweperf_episode_reset": "revert", "lifecycle_mode": "async"}`,
+		"revert with lifecycle mode sync":  `{"sweperf_episode_reset": "revert", "lifecycle_mode": "sync"}`,
+		"revert with implicit resume mode": `{"sweperf_episode_reset": "revert", "lifecycle_mode": "none", "resume_mode": "implicit"}`,
+		"unknown episode reset":            `{"sweperf_episode_reset": "fork", "lifecycle_mode": "none"}`,
+		"unknown lifecycle mode":           `{"lifecycle_mode": "hibernate"}`,
+		"implicit resume mode":             `{"resume_mode": "implicit"}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, _, err := h.Apply([]byte(payload)); err == nil {

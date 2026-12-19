@@ -1,0 +1,309 @@
+# Copyright 2026 The Agent Substrate Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# SWE-Perf RL rollout benchmark suite (Scenario C: 0-4s think time, resident
+# cycles with --lifecycle-mode none, and RevertActor episode reset-and-reuse via
+# --sweperf-episode-reset revert).
+#
+# Entries come in matched gVisor and microVM pairs. Each 1-user baseline precedes
+# its 60-user consumer so from_test resolves within the same orchestrator run.
+#
+# For single-node bare-metal jobs (for example c3-highcpu-192-metal or
+# c4-highmem-288-lssd-metal), raise users to 150 and duration to 30m. For local
+# SSD storage, tighten goodput_strict's resume_max_ms bound from 1500.0 to 500.0.
+
+tests:
+  - name: sweperf_rl_astropy_1_user_gvisor
+    type: locust
+    description: "SWE-Perf RL baseline: 1 user, 4 resident cycles, RevertActor reset, 0-4s think, gVisor"
+    targetCluster: dev
+    file: /app/tests/sweperf.py
+    duration: 5m
+    users: 1
+    workerCount: 1
+    sandboxClass: gvisor
+    workerWaitTimeout: 900
+    flags: &rl_astropy_flags
+      - "--sweperf-template"
+      - "sweperf-astropy-7336"
+      - "--sweperf-total-steps"
+      - "21"
+      - "--sweperf-num-cycles"
+      - "4"
+      - "--sweperf-episode-reset"
+      - "revert"
+      - "--lifecycle-mode"
+      - "none"
+      - "--min-wait-time"
+      - "0.0"
+      - "--max-wait-time"
+      - "4.0"
+      - "--sweperf-resume-retry-budget"
+      - "0"
+    workloads: &rl_astropy_workloads
+      tasks: [astropy-7336]
+    evaluations:
+      - &rl_envelope_health
+        name: envelope_health
+        description: "Failure ratio, revert reliability, and worker memory within the scalability envelope"
+        variables:
+          - name: trial
+            source: run_results
+            source_cfg:
+              metric: trial_summary
+              measurements: [aggregate_failure_ratio, revert_actor_failure_ratio, allocatable_ram_gb]
+          - name: server
+            source: run_results
+            source_cfg:
+              metric: server_summary
+              measurements: [working_set_node_max_gb]
+        conditions:
+          - name: failure_rate
+            cel: "trial.aggregate_failure_ratio <= 0.001"
+          - name: revert_failure_rate
+            cel: "has(trial.revert_actor_failure_ratio) && trial.revert_actor_failure_ratio <= 0.001"
+          - name: worker_memory
+            cel: "server.working_set_node_max_gb < 0.85 * trial.allocatable_ram_gb"
+
+  - name: sweperf_rl_astropy_60_users_gvisor
+    type: locust
+    description: "SWE-Perf RL rollouts: 60 users, 4 resident cycles, RevertActor reset, 0-4s think, gVisor"
+    targetCluster: dev
+    file: /app/tests/sweperf.py
+    duration: 15m
+    users: 60
+    workerCount: 10
+    sandboxClass: gvisor
+    workerWaitTimeout: 900
+    flags: *rl_astropy_flags
+    workloads: *rl_astropy_workloads
+    evaluations:
+      - name: goodput_relaxed
+        description: "RL rollout relaxed goodput (<= 2.0x slowdown vs 1-user baseline, wake gates off) and infra fault rate"
+        variables:
+          - name: goodput
+            source: cel
+            source_cfg:
+              inputs: &rl_goodput_gvisor_inputs
+                - name: records
+                  reader: json_lines
+                  reader_cfg: &rl_records_reader_cfg
+                    file: logs.txt
+                    prefix: "[boomer] "
+                    until: "has(line.msg) && line.msg == 'sweperf shutdown started'"
+                    select: "has(line.msg) && line.msg == 'sweperf task record' && has(line.v) && line.v == 1.0"
+                - name: failures
+                  reader: json_lines
+                  reader_cfg: &rl_failures_reader_cfg
+                    file: logs.txt
+                    prefix: "[boomer] "
+                    until: "has(line.msg) && line.msg == 'sweperf shutdown started'"
+                    select: "has(line.msg) && line.msg in ['sweperf on_start failed; goroutine will retry next iter', 'ResumeActor failed in step', 'execute steps failed', 'RevertActor failed', 'SuspendActor failed', 'SuspendActorAsync failed'] && has(line.episode_id) && line.episode_id != ''"
+                    unique_by: episode_id
+                - name: shutdown
+                  reader: json_lines
+                  reader_cfg: &rl_shutdown_reader_cfg
+                    file: logs.txt
+                    prefix: "[boomer] "
+                    select: "has(line.msg) && line.msg == 'sweperf shutdown started'"
+                - name: summary
+                  reader: json
+                  reader_cfg: {file: server_summary.json}
+                - name: stats
+                  reader: json_lines
+                  reader_cfg: {file: stats.jsonl}
+                - name: one_user
+                  from_test: sweperf_rl_astropy_1_user_gvisor
+                  reader: json_lines
+                  reader_cfg: *rl_records_reader_cfg
+                - name: one_user_stats
+                  from_test: sweperf_rl_astropy_1_user_gvisor
+                  reader: json_lines
+                  reader_cfg: {file: stats.jsonl}
+              locals: &rl_goodput_relaxed_locals
+                - {name: lo, cel: "timestamp(int(summary.data.metadata.steady_start_ts))"}
+                - {name: steady_end, cel: "timestamp(int(summary.data.metadata.steady_end_ts))"}
+                - {name: stop, cel: "size(shutdown.lines) > 0 ? timestamp(shutdown.lines[0].time) : steady_end"}
+                - {name: hi, cel: "stop < steady_end ? stop : steady_end"}
+                - {name: window_s_raw, cel: "double((hi - lo).getSeconds()) + double((hi - lo).getMilliseconds()) / 1000.0"}
+                - {name: hours, cel: "math.greatest(window_s_raw, 0.0) / 3600.0"}
+                - {name: done, cel: "records.lines.filter(t, timestamp(t.end) >= lo && timestamp(t.end) <= hi)"}
+                - {name: recorded_ids, cel: "records.lines.filter(t, has(t.episode_id)).map(t, t.episode_id)"}
+                - {name: lost, cel: "failures.lines.filter(f, !(f.episode_id in recorded_ids) && timestamp(f.time) >= lo && timestamp(f.time) <= hi)"}
+                - {name: one_user_clean, cel: "one_user.lines.filter(t, !t.failed)"}
+                - {name: ref_cel_ms, cel: "size(one_user_clean) > 0 ? round(percentile(one_user_clean.map(t, t.cel_ms), 50.0), 3) : 0.0"}
+                - {name: ref_wall_ms, cel: "size(one_user_clean) > 0 ? round(percentile(one_user_clean.map(t, t.wall_ms), 50.0), 3) : 0.0"}
+                - {name: trials, cel: "stats.lines.filter(l, has(l.metric) && l.metric == 'trial_summary')"}
+                - {name: cores, cel: "size(trials) > 0 && has(trials[size(trials) - 1].measurements) && has(trials[size(trials) - 1].measurements.allocatable_cores) ? double(trials[size(trials) - 1].measurements.allocatable_cores) : 0.0"}
+                - {name: run_async, cel: "stats.lines.exists(l, has(l.metric) && l.metric == 'grpc_SuspendActorAsync')"}
+                - {name: run_sync, cel: "stats.lines.exists(l, has(l.metric) && l.metric == 'grpc_SuspendActor')"}
+                - {name: run_revert, cel: "stats.lines.exists(l, has(l.metric) && l.metric == 'grpc_RevertActor')"}
+                - {name: one_async, cel: "one_user_stats.lines.exists(l, has(l.metric) && l.metric == 'grpc_SuspendActorAsync')"}
+                - {name: one_sync, cel: "one_user_stats.lines.exists(l, has(l.metric) && l.metric == 'grpc_SuspendActor')"}
+                - {name: one_revert, cel: "one_user_stats.lines.exists(l, has(l.metric) && l.metric == 'grpc_RevertActor')"}
+                - {name: run_mode, cel: "(run_async && run_sync) || (run_revert && (run_async || run_sync)) ? 'mixed' : (run_revert ? 'revert' : (run_async ? 'async' : (run_sync ? 'sync' : '')))"}
+                - {name: one_mode, cel: "(one_async && one_sync) || (one_revert && (one_async || one_sync)) ? 'mixed' : (one_revert ? 'revert' : (one_async ? 'async' : (one_sync ? 'sync' : '')))"}
+                - {name: clean_done, cel: "done.filter(t, !t.failed && t.wall_ms > 0.0)"}
+                - {name: reverted_done, cel: "done.filter(t, has(t.revert_ms))"}
+                - {name: infra_fault_done, cel: "done.filter(t, t.failed && (!has(t.fault_tier) || t.fault_tier != 'tier2_policy'))"}
+                - {name: policy_fault_done, cel: "done.filter(t, t.failed && has(t.fault_tier) && t.fault_tier == 'tier2_policy')"}
+                - {name: infra_fault_lost, cel: "lost.filter(f, !has(f.fault_tier) || f.fault_tier != 'tier2_policy')"}
+                - {name: good, cel: "done.filter(t, !t.failed && t.cel_ms <= 2.0 * ref_cel_ms)"}
+              checks: &rl_goodput_checks
+                - {name: has_shutdown, cel: "size(shutdown.lines) > 0"}
+                - {name: same_lifecycle_mode, cel: "one_mode == 'revert' && (run_mode == 'revert' || (run_mode == '' && !done.exists(t, !t.failed)))"}
+                - {name: same_record_mode, cel: "done.all(t, has(t.episode_reset) && t.episode_reset == 'revert' && has(t.lifecycle_mode) && t.lifecycle_mode == 'none') && one_user_clean.all(t, has(t.episode_reset) && t.episode_reset == 'revert' && has(t.lifecycle_mode) && t.lifecycle_mode == 'none')"}
+                - {name: one_user_has_clean_tasks, cel: "size(one_user_clean) > 0"}
+                - {name: ref_cel_positive, cel: "ref_cel_ms > 0.0"}
+                - {name: tasks_in_steady_window, cel: "size(done) + size(lost) > 0"}
+                - {name: has_allocatable_cores, cel: "cores > 0.0"}
+                - {name: positive_steady_window, cel: "hours > 0.0"}
+              values: &rl_goodput_values
+                - {name: good, cel: "double(size(good))"}
+                - {name: done, cel: "double(size(done))"}
+                - {name: lost, cel: "double(size(lost))"}
+                - {name: good_ratio_pct, cel: "round(100.0 * double(size(good)) / double(size(done) + size(lost)), 2)"}
+                - {name: good_per_vcpu_hour, cel: "round(double(size(good)) / hours / cores, 4)"}
+                - {name: cel_ms_ratio_p50, cel: "size(done) > 0 ? dyn(round(percentile(done.map(t, t.cel_ms / ref_cel_ms), 50.0), 3)) : null"}
+                - {name: cel_ms_ratio_p90, cel: "size(done) > 0 ? dyn(round(percentile(done.map(t, t.cel_ms / ref_cel_ms), 90.0), 3)) : null"}
+                - {name: cel_ms_ratio_p99, cel: "size(done) > 0 ? dyn(round(percentile(done.map(t, t.cel_ms / ref_cel_ms), 99.0), 3)) : null"}
+                - {name: wall_ms_ratio_p50, cel: "size(done) > 0 && ref_wall_ms > 0.0 ? dyn(round(percentile(done.map(t, t.wall_ms / ref_wall_ms), 50.0), 3)) : null"}
+                - {name: wall_ms_ratio_p90, cel: "size(done) > 0 && ref_wall_ms > 0.0 ? dyn(round(percentile(done.map(t, t.wall_ms / ref_wall_ms), 90.0), 3)) : null"}
+                - {name: active_efficiency_p50, cel: "size(clean_done) > 0 ? dyn(round(percentile(clean_done.map(t, ref_cel_ms / t.wall_ms), 50.0), 3)) : null"}
+                - {name: revert_ms_p50, cel: "size(reverted_done) > 0 ? dyn(round(percentile(reverted_done.map(t, t.revert_ms), 50.0), 2)) : null"}
+                - {name: revert_ms_p90, cel: "size(reverted_done) > 0 ? dyn(round(percentile(reverted_done.map(t, t.revert_ms), 90.0), 2)) : null"}
+                - {name: infra_fault_rate_pct, cel: "round(100.0 * double(size(infra_fault_done) + size(infra_fault_lost)) / double(size(done) + size(lost)), 3)"}
+                - {name: policy_fault_count, cel: "double(size(policy_fault_done))"}
+        conditions: &rl_goodput_relaxed_conditions
+          - name: good_ratio
+            cel: "goodput.good_ratio_pct >= 80.0"
+          - name: infra_fault_rate
+            cel: "goodput.infra_fault_rate_pct <= 2.0"
+      - name: goodput_strict
+        description: "RL rollout strict goodput (<= 1.5x slowdown, resume <= 1500ms, ttfe <= 1000ms)"
+        variables:
+          - name: goodput
+            source: cel
+            source_cfg:
+              inputs: *rl_goodput_gvisor_inputs
+              locals: &rl_goodput_strict_locals
+                - {name: lo, cel: "timestamp(int(summary.data.metadata.steady_start_ts))"}
+                - {name: steady_end, cel: "timestamp(int(summary.data.metadata.steady_end_ts))"}
+                - {name: stop, cel: "size(shutdown.lines) > 0 ? timestamp(shutdown.lines[0].time) : steady_end"}
+                - {name: hi, cel: "stop < steady_end ? stop : steady_end"}
+                - {name: window_s_raw, cel: "double((hi - lo).getSeconds()) + double((hi - lo).getMilliseconds()) / 1000.0"}
+                - {name: hours, cel: "math.greatest(window_s_raw, 0.0) / 3600.0"}
+                - {name: done, cel: "records.lines.filter(t, timestamp(t.end) >= lo && timestamp(t.end) <= hi)"}
+                - {name: recorded_ids, cel: "records.lines.filter(t, has(t.episode_id)).map(t, t.episode_id)"}
+                - {name: lost, cel: "failures.lines.filter(f, !(f.episode_id in recorded_ids) && timestamp(f.time) >= lo && timestamp(f.time) <= hi)"}
+                - {name: one_user_clean, cel: "one_user.lines.filter(t, !t.failed)"}
+                - {name: ref_cel_ms, cel: "size(one_user_clean) > 0 ? round(percentile(one_user_clean.map(t, t.cel_ms), 50.0), 3) : 0.0"}
+                - {name: ref_wall_ms, cel: "size(one_user_clean) > 0 ? round(percentile(one_user_clean.map(t, t.wall_ms), 50.0), 3) : 0.0"}
+                - {name: trials, cel: "stats.lines.filter(l, has(l.metric) && l.metric == 'trial_summary')"}
+                - {name: cores, cel: "size(trials) > 0 && has(trials[size(trials) - 1].measurements) && has(trials[size(trials) - 1].measurements.allocatable_cores) ? double(trials[size(trials) - 1].measurements.allocatable_cores) : 0.0"}
+                - {name: run_async, cel: "stats.lines.exists(l, has(l.metric) && l.metric == 'grpc_SuspendActorAsync')"}
+                - {name: run_sync, cel: "stats.lines.exists(l, has(l.metric) && l.metric == 'grpc_SuspendActor')"}
+                - {name: run_revert, cel: "stats.lines.exists(l, has(l.metric) && l.metric == 'grpc_RevertActor')"}
+                - {name: one_async, cel: "one_user_stats.lines.exists(l, has(l.metric) && l.metric == 'grpc_SuspendActorAsync')"}
+                - {name: one_sync, cel: "one_user_stats.lines.exists(l, has(l.metric) && l.metric == 'grpc_SuspendActor')"}
+                - {name: one_revert, cel: "one_user_stats.lines.exists(l, has(l.metric) && l.metric == 'grpc_RevertActor')"}
+                - {name: run_mode, cel: "(run_async && run_sync) || (run_revert && (run_async || run_sync)) ? 'mixed' : (run_revert ? 'revert' : (run_async ? 'async' : (run_sync ? 'sync' : '')))"}
+                - {name: one_mode, cel: "(one_async && one_sync) || (one_revert && (one_async || one_sync)) ? 'mixed' : (one_revert ? 'revert' : (one_async ? 'async' : (one_sync ? 'sync' : '')))"}
+                - {name: clean_done, cel: "done.filter(t, !t.failed && t.wall_ms > 0.0)"}
+                - {name: reverted_done, cel: "done.filter(t, has(t.revert_ms))"}
+                - {name: infra_fault_done, cel: "done.filter(t, t.failed && (!has(t.fault_tier) || t.fault_tier != 'tier2_policy'))"}
+                - {name: policy_fault_done, cel: "done.filter(t, t.failed && has(t.fault_tier) && t.fault_tier == 'tier2_policy')"}
+                - {name: infra_fault_lost, cel: "lost.filter(f, !has(f.fault_tier) || f.fault_tier != 'tier2_policy')"}
+                - {name: good, cel: "done.filter(t, !t.failed && (!has(t.resume_max_ms) || t.resume_max_ms <= 1500.0) && (!has(t.ttfe_max_ms) || t.ttfe_max_ms <= 1000.0) && t.cel_ms <= 1.5 * ref_cel_ms)"}
+              checks: *rl_goodput_checks
+              values: *rl_goodput_values
+        conditions: &rl_goodput_strict_conditions
+          - name: good_ratio
+            cel: "goodput.good_ratio_pct >= 80.0"
+      - *rl_envelope_health
+
+  - name: sweperf_rl_astropy_1_user_microvm
+    type: locust
+    description: "SWE-Perf RL baseline: 1 user, 4 resident cycles, RevertActor reset, 0-4s think, microVM"
+    targetCluster: dev
+    file: /app/tests/sweperf.py
+    duration: 5m
+    users: 1
+    workerCount: 1
+    sandboxClass: microvm
+    workerWaitTimeout: 900
+    flags: *rl_astropy_flags
+    workloads: *rl_astropy_workloads
+    evaluations:
+      - *rl_envelope_health
+
+  - name: sweperf_rl_astropy_60_users_microvm
+    type: locust
+    description: "SWE-Perf RL rollouts: 60 users, 4 resident cycles, RevertActor reset, 0-4s think, microVM"
+    targetCluster: dev
+    file: /app/tests/sweperf.py
+    duration: 15m
+    users: 60
+    workerCount: 10
+    sandboxClass: microvm
+    workerWaitTimeout: 900
+    flags: *rl_astropy_flags
+    workloads: *rl_astropy_workloads
+    evaluations:
+      - name: goodput_relaxed
+        description: "RL rollout relaxed goodput (<= 2.0x slowdown vs 1-user baseline, wake gates off) and infra fault rate"
+        variables:
+          - name: goodput
+            source: cel
+            source_cfg:
+              inputs: &rl_goodput_microvm_inputs
+                - name: records
+                  reader: json_lines
+                  reader_cfg: *rl_records_reader_cfg
+                - name: failures
+                  reader: json_lines
+                  reader_cfg: *rl_failures_reader_cfg
+                - name: shutdown
+                  reader: json_lines
+                  reader_cfg: *rl_shutdown_reader_cfg
+                - name: summary
+                  reader: json
+                  reader_cfg: {file: server_summary.json}
+                - name: stats
+                  reader: json_lines
+                  reader_cfg: {file: stats.jsonl}
+                - name: one_user
+                  from_test: sweperf_rl_astropy_1_user_microvm
+                  reader: json_lines
+                  reader_cfg: *rl_records_reader_cfg
+                - name: one_user_stats
+                  from_test: sweperf_rl_astropy_1_user_microvm
+                  reader: json_lines
+                  reader_cfg: {file: stats.jsonl}
+              locals: *rl_goodput_relaxed_locals
+              checks: *rl_goodput_checks
+              values: *rl_goodput_values
+        conditions: *rl_goodput_relaxed_conditions
+      - name: goodput_strict
+        description: "RL rollout strict goodput (<= 1.5x slowdown, resume <= 1500ms, ttfe <= 1000ms)"
+        variables:
+          - name: goodput
+            source: cel
+            source_cfg:
+              inputs: *rl_goodput_microvm_inputs
+              locals: *rl_goodput_strict_locals
+              checks: *rl_goodput_checks
+              values: *rl_goodput_values
+        conditions: *rl_goodput_strict_conditions
+      - *rl_envelope_health

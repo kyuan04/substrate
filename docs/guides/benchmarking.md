@@ -329,8 +329,10 @@ milliseconds.
   on the `ResumeWithRetry` row) and `resume_retries` (refused attempts retried), all three
   omitted for a no-op resume, and `ttfe_ms` (resume start to the asynchronous ack; omitted
   without one, and for a no-op resume even when its execute got one).
-* `ResumeActor failed in step`: also carries `wall_ms`, `resume_retries` and `gave_up` (no
-  budget left for another backoff). The cycle is retried on the next iteration, and the failed
+* `ResumeActor failed in step`: also carries `episode_id`, `fault_tier`, `wall_ms`,
+  `resume_retries` and `gave_up` (no budget left for another backoff). Transient failures
+  retry the cycle on the next iteration. Terminal errors such as `ACTOR_STATE_CRASHED` or
+  three consecutive persistent failures abort the episode and replace the actor. The failed
   attempt's time counts toward the task's `wall_ms`.
 * `sweperf task record`, one per finished task: `v` (1), `user` (boomer goroutine ID, unique
   per boomer process), `actor`, `template`, `cycles` and `steps` (the cycle and trace step
@@ -343,10 +345,12 @@ milliseconds.
   when the resume was retried), `ttfe_max_ms` (slowest `ttfe_ms`; omitted when no cycle after
   the no-op resume got an asynchronous ack, so always for a one-cycle task), `retries`
   (failed resumes), `capacity_retries` (ResumeActor attempts refused for capacity and retried
-  within the budget), `failed`, and the first failure's `fail_step` (`resume`, `execute` or
-  `suspend`) and `fail_cycle`.
+  within the budget), `failed`, and the first failure's `fail_step` (`resume`, `execute`,
+  `suspend`, or `revert`) and `fail_cycle`.
 * `SuspendActorAsync failed` (`SuspendActor failed` in the sync lifecycle mode): `actor` and
   `err`. Like the other failure lines, it ties a task that never logged a record to its actor.
+* `RevertActor failed`: `actor`, `episode_id`, `fault_tier`, `attempts`, and `err`. Logged
+  when an end-of-episode `RevertActor` fails and the worker replaces the actor.
 * `sweperf on_start failed`: also carries `user`, to tie a failed start to its user.
 * `DeleteActor failed; the actor is leaked`: `actor`, `attempts` and `err`. The client gave
   up on the delete and the actor was left behind.
@@ -358,6 +362,38 @@ milliseconds.
   `DeleteActor` attempts that were retried, and actors given up on, over the whole run).
   Use `actors_left` for leaks: `delete_failures` misses deletes still retrying when shutdown
   ran out of time.
+
+#### Sweperf RL Rollout Mode
+
+To model RL rollout loops, pass `--sweperf-episode-reset=revert` with `--lifecycle-mode=none`
+and short 0-4s think times (`--min-wait-time 0.0 --max-wait-time 4.0`). Each user keeps its
+actor resident across the cycles of an episode, then calls `RevertActor` to rewind the actor
+to its golden snapshot and reuse it for the next episode.
+
+* `--sweperf-episode-reset`: Episode reset strategy (`recreate` by default, or `revert`).
+  Combining `revert` with any lifecycle mode other than `none` fails validation, because
+  suspending between cycles advances the actor's durable snapshot past the golden snapshot.
+* **Episode reuse and failure recovery**: Reused episodes resume from the golden snapshot on
+  cycle 1 and stay resident on later cycles. If `RevertActor` fails or `ResumeActor` returns
+  a terminal error such as `ACTOR_STATE_CRASHED` (recorded on `CrashCount`), the worker
+  deletes the actor and creates a fresh one on the next iteration.
+* **Metrics and task records**: `RevertActor` and `RevertActor_rtt` record end-of-episode
+  reset latency, and `TaskWallClock` includes the episode's `RevertActor` wall time. Each
+  `sweperf task record` (`v: 1`) adds `episode_reset`, `lifecycle_mode`, `episode_id`
+  (`<actor>#<episode>`), `episode`, `reused`, and `fault_tier` (empty on clean episodes,
+  or `tier1_before_episode`, `tier2_policy`, or `tier3_during_episode` on failures), plus
+  `revert_ms` when `RevertActor` ran.
+* **Declarative suite and goodput evaluations**:
+  [automation/tests_sweperf_rl.yaml](../../benchmarking/automation/tests_sweperf_rl.yaml)
+  defines paired 1-user baseline and 60-user rollout runs for both gVisor
+  (`sandboxClass: gvisor`) and microVM (`sandboxClass: microvm`). Each multi-user entry runs
+  `envelope_health` plus two goodput evaluations against its preceding 1-user baseline:
+  * `goodput_relaxed`: Primary RL metric. Counts clean episodes with `cel_ms <= 2.0` times
+    the 1-user median, with wake latency gates off, and checks `good_ratio_pct >= 80.0` and
+    `infra_fault_rate_pct <= 2.0`.
+  * `goodput_strict`: Companion interactive baseline. Counts clean episodes with
+    `cel_ms <= 1.5` times the 1-user median, `resume_max_ms <= 1500.0`, and
+    `ttfe_max_ms <= 1000.0`, and checks `good_ratio_pct >= 80.0`.
 
 ### ate-env Benchmark
 

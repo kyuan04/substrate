@@ -110,14 +110,20 @@ func init() {
 type knobs struct {
 	dynconfig.WaitTime
 	// Lifecycle picks how each cycle ends: lifecycle_mode "async" (or
-	// empty) sends an asynchronous SuspendActor, "sync" a synchronous one.
-	// "none" and resume_mode "implicit" are refused, since every sweperf
-	// cycle ends in a suspend and resumes with ResumeActor.
+	// empty) sends an asynchronous SuspendActor, "sync" a synchronous one,
+	// and "none" keeps the actor resident when sweperf_episode_reset is
+	// "revert". resume_mode "implicit" is refused because sweperf resumes
+	// with ResumeActor.
 	dynconfig.Lifecycle
 	Template       string `json:"sweperf_template"`
 	TotalSteps     int    `json:"sweperf_total_steps"`
 	NumCycles      int    `json:"sweperf_num_cycles"`
 	PollIntervalMs int    `json:"sweperf_poll_interval_ms"`
+	// EpisodeReset picks what happens when an episode ends. "recreate" (or
+	// empty) deletes the actor and starts a fresh one. "revert" calls
+	// RevertActor to rewind to the golden snapshot and requires
+	// lifecycle_mode "none".
+	EpisodeReset string `json:"sweperf_episode_reset"`
 	// ResumeRetryBudget bounds how long a cycle keeps retrying a ResumeActor
 	// the fleet had no room for (ResourceExhausted or Unavailable) before giving
 	// up on the cycle, with backoff from 50ms to 4s (plus up to 10% jitter). The
@@ -146,8 +152,8 @@ var knobsCodec = dynconfig.Typed[knobs]{
 		if err := k.Lifecycle.Validate(); err != nil {
 			return err
 		}
-		if k.LifecycleMode == dynconfig.LifecycleModeNone {
-			return fmt.Errorf("sweperf does not support lifecycle_mode %q: every cycle ends in a suspend", k.LifecycleMode)
+		if err := validateEpisodeReset(k); err != nil {
+			return err
 		}
 		if k.ResumeMode == dynconfig.ResumeModeImplicit {
 			return fmt.Errorf("sweperf does not support resume_mode %q: it resumes with ResumeActor", k.ResumeMode)
@@ -313,8 +319,12 @@ func canceled(ctx context.Context) bool {
 // the --sweperf-* locust flags (common/sweperf_config.py); an unset field
 // falls back to the built-in default below.
 func (r *sweperfRuntime) resolveConfig() (string, int, int) {
-	dyn := dynconfig.Get[knobs](r.cfg.Dyn)
+	return resolveConfigFrom(dynconfig.Get[knobs](r.cfg.Dyn))
+}
 
+// resolveConfigFrom resolves template, total steps, and cycle count from a
+// single dynconfig snapshot so callers do not mix fields across updates.
+func resolveConfigFrom(dyn knobs) (string, int, int) {
 	template := dyn.Template
 	if template == "" {
 		template = defaultSweperfTemplate
@@ -397,11 +407,8 @@ func (r *sweperfRuntime) runCycle() {
 
 	user.step(r.runCtx)
 
-	if user.isDone() {
-		if r.runCtx.Err() == nil { // a task finished as shutdown began records nothing
-			user.recordTaskMetrics()
-		}
-		r.retireUser(gid, user, releaseCycle)
+	if user.isDone() || user.aborted {
+		r.finishEpisode(gid, user, releaseCycle)
 	}
 }
 
@@ -423,16 +430,20 @@ func (r *sweperfRuntime) bindUser(gid int64, onTeardown func()) *sweperfUser {
 // failure it tears the actor down and logs the error with the user, actor and
 // template, so a failed start can be tied to its task.
 func (r *sweperfRuntime) startUser(ctx context.Context, onTeardown func()) (_ *sweperfUser, err error) {
-	tmpl, totalSteps, numCycles := r.resolveConfig()
+	dyn := dynconfig.Get[knobs](r.cfg.Dyn)
+	tmpl, totalSteps, numCycles := resolveConfigFrom(dyn)
 	chunks := generateDynamicChunks(totalSteps, numCycles)
 
 	u := &sweperfUser{
-		cfg:          r.cfg,
-		actorName:    "sb-" + uuid.NewString(),
-		templateName: tmpl,
-		userClass:    sweperfUserClass,
-		chunks:       chunks,
-		cycleIndex:   0,
+		cfg:           r.cfg,
+		actorName:     "sb-" + uuid.NewString(),
+		templateName:  tmpl,
+		userClass:     sweperfUserClass,
+		chunks:        chunks,
+		cycleIndex:    0,
+		episode:       1,
+		episodeReset:  resolveEpisodeReset(dyn),
+		lifecycleMode: resolveLifecycleMode(dyn),
 		// bindUser and every cycle of this session run on this goroutine.
 		userID:    boomerutil.GoroutineID(),
 		taskStart: time.Now(),
@@ -447,6 +458,8 @@ func (r *sweperfRuntime) startUser(ctx context.Context, onTeardown func()) (_ *s
 			slog.Warn("sweperf on_start failed; goroutine will retry next iter",
 				slog.Int64("user", u.userID),
 				slog.String("actor", u.actorName),
+				slog.String("episode_id", u.episodeID()),
+				slog.String("fault_tier", faultTierBeforeEpisode),
 				slog.String("template", u.templateName),
 				slog.String("err", err.Error()),
 			)
@@ -590,9 +603,11 @@ func (r *sweperfRuntime) shutdown(ctx context.Context) {
 	)
 }
 
-// sweperfUser is one benchmark session: a single actor, the cycle plan it
-// runs once, and its progress through that plan. Owned by one boomer goroutine,
-// so its fields need no locking, except cleanedUp, which shutdown also claims.
+// sweperfUser holds one boomer goroutine's actor, current episode plan, and
+// progress through that plan. In recreate mode each actor runs one episode,
+// and in revert mode it runs multiple episodes across RevertActor resets.
+// Only that goroutine touches its fields, except cleanedUp, which shutdown
+// also claims.
 type sweperfUser struct {
 	cfg          *userclass.Config
 	actorName    string
@@ -603,8 +618,10 @@ type sweperfUser struct {
 	// cleanedUp is claimed by whichever of the owning goroutine or shutdown
 	// tears the actor down first, so the actor is deleted once.
 	cleanedUp atomic.Bool
-	// awake is set while the actor is still running from pollLiveness; the
-	// next resume is then a no-op and its success samples are not recorded.
+	// awake is true while the actor is running from pollLiveness, or after
+	// ResumeActor succeeds in lifecycle_mode "none". In async/sync modes the
+	// first cycle's resume is a no-op whose success samples are not recorded.
+	// In lifecycle_mode "none", cycles while awake skip ResumeActor.
 	awake bool
 	// Container compute and per-cycle wall clock so far, and whether any cycle failed.
 	loopCEL    time.Duration
@@ -612,7 +629,7 @@ type sweperfUser struct {
 	loopFailed bool
 	// Facts for the task record (logTaskRecord).
 	userID      int64         // boomer goroutine ID, unique per boomer process
-	taskStart   time.Time     // when startUser began
+	taskStart   time.Time     // when startUser began, or cycle 1 start on reused episodes
 	startupDur  time.Duration // CreateActor until the sandbox answered /status
 	loopThink   time.Duration // think time between this task's cycles
 	loopRetries int           // failed resumes, each of which retries its cycle
@@ -623,8 +640,21 @@ type sweperfUser struct {
 	// time including waits when the resume was retried.
 	resumeMax time.Duration
 	ttfeMax   time.Duration // slowest resume-to-ack; zero when no cycle after the no-op resume got an async ack
-	failStep  string        // first failed step: resume, execute or suspend
+	failStep  string        // first failed step: resume, execute, suspend, or revert
 	failCycle int           // cycle of failStep
+	// Episode state snapshotted in startUser or resetForNextEpisode.
+	episode       int
+	reused        bool
+	episodeReset  string
+	lifecycleMode string
+	revertDur     time.Duration
+	reverted      bool
+	faultTier     string
+	// aborted ends the episode after the current step without running later
+	// chunks. needsReplace retires the actor instead of reverting it.
+	aborted                   bool
+	needsReplace              bool
+	consecutiveResumeFailures int
 }
 
 // ref is the control-plane reference to this user's actor.
@@ -682,6 +712,7 @@ type resumeOutcome struct {
 	retries int           // number of retry attempts after the first (attempts - 1)
 	ok      bool          // whether ResumeActor succeeded
 	gaveUp  bool          // true when a capacity error left no budget for another backoff
+	err     error         // error from the final ResumeActor attempt when !ok
 }
 
 // isCapacityError reports whether err indicates the fleet or control plane had
@@ -762,13 +793,17 @@ func (u *sweperfUser) resume(ctx context.Context) resumeOutcome {
 	if gaveUp {
 		bmetrics.RecordFailure(derivedMetricMethod, resumeRetryGiveUpMetric, u.userClass, total, err.Error())
 	}
+	if boomerutil.IsCrashed(err) {
+		bmetrics.RecordFailure(derivedMetricMethod, crashCountMetric, u.userClass, 0, "actor entered ACTOR_STATE_CRASHED")
+	}
 	slog.Error("ResumeActor failed",
 		slog.String("actor", u.actorName),
+		slog.String("episode_id", u.episodeID()),
 		slog.Int("retries", retries),
 		slog.Bool("gave_up", gaveUp),
 		slog.Duration("waited", total),
 		slog.String("err", err.Error()))
-	return resumeOutcome{latency: latency, total: total, retries: retries, gaveUp: gaveUp}
+	return resumeOutcome{latency: latency, total: total, retries: retries, gaveUp: gaveUp, err: err}
 }
 
 // suspend snapshots the actor and puts it to sleep, ending a cycle. It reports
@@ -777,7 +812,7 @@ func (u *sweperfUser) resume(ctx context.Context) resumeOutcome {
 // lifecycle mode it is synchronous and recorded as SuspendActor.
 func (u *sweperfUser) suspend(ctx context.Context) bool {
 	name, mode := "SuspendActorAsync", ateapi.DurabilityMode_DURABILITY_MODE_ASYNCHRONOUS
-	if dynconfig.Get[knobs](u.cfg.Dyn).LifecycleMode == dynconfig.LifecycleModeSync {
+	if u.effectiveLifecycleMode() == dynconfig.LifecycleModeSync {
 		name, mode = "SuspendActor", ateapi.DurabilityMode_DURABILITY_MODE_SYNCHRONOUS
 	}
 	err := u.tracedCall(ctx, name, func(callCtx context.Context, tr *metadata.MD) error {
@@ -788,7 +823,14 @@ func (u *sweperfUser) suspend(ctx context.Context) bool {
 		return err
 	})
 	if err != nil {
-		slog.Error(name+" failed", slog.String("actor", u.actorName), slog.String("err", err.Error()))
+		if !canceled(ctx) {
+			slog.Error(name+" failed",
+				slog.String("actor", u.actorName),
+				slog.String("episode_id", u.episodeID()),
+				slog.String("fault_tier", faultTierDuringEpisode),
+				slog.String("err", err.Error()),
+			)
+		}
 		return false
 	}
 	return true
@@ -1058,11 +1100,14 @@ func (u *sweperfUser) totalSteps() int {
 }
 
 // step runs one cycle: resume the actor, replay that cycle's slice of the
-// trace, then suspend it again. The final cycle skips the suspend, since the
-// actor is deleted straight after.
+// trace, then suspend it again. The final cycle skips the suspend, and
+// lifecycle_mode "none" skips both suspend and resident-cycle resumes.
 func (u *sweperfUser) step(ctx context.Context) {
 	if u.cycleIndex >= len(u.chunks) {
 		return
+	}
+	if u.taskStart.IsZero() {
+		u.taskStart = time.Now()
 	}
 
 	cycleNum := u.cycleIndex + 1
@@ -1070,47 +1115,43 @@ func (u *sweperfUser) step(ctx context.Context) {
 
 	slog.Info("Starting sweperf cycle",
 		slog.String("actor", u.actorName),
+		slog.String("episode_id", u.episodeID()),
 		slog.Int("cycle", cycleNum),
 		slog.Int("start_step", chunk.start+1),
 		slog.Int("end_step", chunk.end),
 	)
 
 	// 1. Resume actor
-	noopResume := u.awake
+	lifecycleMode := u.effectiveLifecycleMode()
+	skippedResume := lifecycleMode == dynconfig.LifecycleModeNone && u.awake
+	noopResume := skippedResume || u.awake
 	resumeStart := time.Now()
 	// Summed per cycle so the between-cycle think time stays out of the total.
 	defer func() { u.loopWall += time.Since(resumeStart) }()
-	// A cycle cut short by shutdown returns without recording or advancing.
-	res := u.resume(ctx)
-	if !res.ok {
-		if canceled(ctx) {
+	var res resumeOutcome
+	var resumeLatency time.Duration
+	if !skippedResume {
+		// A cycle cut short by shutdown returns without recording or advancing.
+		res = u.resume(ctx)
+		if !res.ok {
+			if canceled(ctx) {
+				return
+			}
+			u.handleResumeFailure(cycleNum, resumeStart, res)
 			return
 		}
-		u.loopFailed = true
-		u.loopRetries++
+		u.consecutiveResumeFailures = 0
+		resumeLatency = res.latency
+		u.awake = lifecycleMode == dynconfig.LifecycleModeNone
 		u.capacityRetries += res.retries
-		u.noteFailure("resume", cycleNum)
-		bmetrics.RecordFailure(derivedMetricMethod, resumeToFirstExecMetric, u.userClass,
-			time.Since(resumeStart), "ResumeActor failed")
-		slog.Error("ResumeActor failed in step",
-			slog.String("actor", u.actorName),
-			slog.Int("cycle", cycleNum),
-			slog.Int("resume_retries", res.retries),
-			slog.Bool("gave_up", res.gaveUp),
-			slog.Float64("wall_ms", boomerutil.MsFloat(time.Since(resumeStart))),
-		)
-		return
-	}
-	resumeLatency := res.latency
-	u.awake = false
-	u.capacityRetries += res.retries
-	if !noopResume {
-		d := resumeLatency
-		if res.retries > 0 {
-			// Include the capacity-retry waits.
-			d = res.total
+		if !noopResume {
+			d := resumeLatency
+			if res.retries > 0 {
+				// Include the capacity-retry waits.
+				d = res.total
+			}
+			u.resumeMax = max(u.resumeMax, d)
 		}
-		u.resumeMax = max(u.resumeMax, d)
 	}
 
 	// 2. Execute step range chunk inside sandbox
@@ -1120,11 +1161,20 @@ func (u *sweperfUser) step(ctx context.Context) {
 	}
 	cycleCEL := execDur
 	if err != nil {
+		tier := faultTierDuringEpisode
+		if isPolicyError(err) {
+			tier = faultTierPolicy
+		}
 		u.loopFailed = true
-		u.noteFailure("execute", cycleNum)
+		u.noteFailure("execute", cycleNum, tier)
+		if u.effectiveEpisodeReset() == episodeResetRevert {
+			u.aborted = true
+		}
 		cycleCEL = 0
 		slog.Error("execute steps failed",
 			slog.String("actor", u.actorName),
+			slog.String("episode_id", u.episodeID()),
+			slog.String("fault_tier", tier),
 			slog.Int("cycle", cycleNum),
 			slog.String("err", err.Error()),
 		)
@@ -1136,32 +1186,34 @@ func (u *sweperfUser) step(ctx context.Context) {
 		ttfe = ackAt.Sub(resumeStart)
 		u.ttfeMax = max(u.ttfeMax, ttfe)
 	}
-	// A no-op resume would record a near-zero sample; failures still count.
-	if !noopResume || ackAt.IsZero() {
+	// A no-op resume would record a near-zero sample; failures still count
+	// except on resident cycles that skipped ResumeActor.
+	if !skippedResume && (!noopResume || ackAt.IsZero()) {
 		u.recordResumeToFirstExec(resumeStart, ackAt, err)
 	}
 	u.recordCycleCEL(execDur, err)
 
-	// 3. Suspend actor, unless this was the last cycle
+	// 3. Suspend actor, unless this was the last cycle or lifecycle_mode is none.
 	suspended := true
-	if cycleNum < len(u.chunks) {
+	if lifecycleMode != dynconfig.LifecycleModeNone && cycleNum < len(u.chunks) {
 		if suspended = u.suspend(ctx); !suspended {
 			if canceled(ctx) {
 				return
 			}
 			u.loopFailed = true
-			u.noteFailure("suspend", cycleNum)
+			u.noteFailure("suspend", cycleNum, faultTierDuringEpisode)
 		}
 	}
 
 	attrs := []any{
 		slog.String("actor", u.actorName),
+		slog.String("episode_id", u.episodeID()),
 		slog.Int("cycle", cycleNum),
 		slog.Float64("cel_ms", boomerutil.MsFloat(cycleCEL)),
 		slog.Float64("wall_ms", boomerutil.MsFloat(time.Since(resumeStart))),
 		slog.Bool("ok", err == nil && suspended),
 	}
-	// A no-op resume and a reply without an async ack have nothing to report.
+	// A skipped or no-op resume and a reply without an async ack have nothing to report.
 	if !noopResume {
 		attrs = append(attrs,
 			slog.Float64("resume_ms", boomerutil.MsFloat(resumeLatency)),
@@ -1235,6 +1287,11 @@ func (u *sweperfUser) logTaskRecord() {
 		slog.Int("v", 1),
 		slog.Int64("user", u.userID),
 		slog.String("actor", u.actorName),
+		slog.String("episode_id", u.episodeID()),
+		slog.Int("episode", u.episodeNum()),
+		slog.Bool("reused", u.reused),
+		slog.String("episode_reset", u.effectiveEpisodeReset()),
+		slog.String("lifecycle_mode", u.effectiveLifecycleMode()),
 		slog.String("template", u.templateName),
 		slog.Int("cycles", len(u.chunks)),
 		slog.Int("steps", u.totalSteps()),
@@ -1250,17 +1307,26 @@ func (u *sweperfUser) logTaskRecord() {
 		slog.Bool("failed", u.loopFailed),
 		slog.String("fail_step", u.failStep),
 		slog.Int("fail_cycle", u.failCycle),
+		slog.String("fault_tier", u.faultTier),
 	}
 	if u.ttfeMax > 0 {
 		attrs = append(attrs, slog.Float64("ttfe_max_ms", boomerutil.MsFloat(u.ttfeMax)))
 	}
+	if u.reverted {
+		attrs = append(attrs, slog.Float64("revert_ms", boomerutil.MsFloat(u.revertDur)))
+	}
 	slog.Info("sweperf task record", attrs...)
 }
 
-// noteFailure keeps the task's first failed step and its cycle.
-func (u *sweperfUser) noteFailure(step string, cycle int) {
+// noteFailure keeps the task's first failed step and its cycle, and records
+// its fault tier. A later tier3_during_episode fault upgrades tier2_policy so
+// an infrastructure failure is not masked by an earlier command exit.
+func (u *sweperfUser) noteFailure(step string, cycle int, tier string) {
 	if u.failStep == "" {
 		u.failStep, u.failCycle = step, cycle
+	}
+	if u.faultTier == "" || (u.faultTier == faultTierPolicy && tier == faultTierDuringEpisode) {
+		u.faultTier = tier
 	}
 }
 
@@ -1329,7 +1395,7 @@ func (u *sweperfUser) pollJobCompletion(ctx context.Context, jobID string, cycle
 				if err := json.Unmarshal(body, &jobResp); err == nil {
 					if strings.EqualFold(jobResp.Status, "COMPLETED") {
 						if jobResp.ExitCode != nil && *jobResp.ExitCode != 0 {
-							return 0, fmt.Errorf("cycle %d job %s failed with exit code %d", cycleNum, jobID, *jobResp.ExitCode)
+							return 0, fmt.Errorf("%w: cycle %d job %s failed with exit code %d", errJobExit, cycleNum, jobID, *jobResp.ExitCode)
 						}
 						return time.Duration(jobResp.ExecutionDurationMs * float64(time.Millisecond)), nil
 					}
@@ -1338,7 +1404,7 @@ func (u *sweperfUser) pollJobCompletion(ctx context.Context, jobID string, cycle
 						if jobResp.ExitCode != nil {
 							exitCode = *jobResp.ExitCode
 						}
-						return 0, fmt.Errorf("cycle %d job %s failed with exit code %d: %s", cycleNum, jobID, exitCode, jobResp.Error)
+						return 0, fmt.Errorf("%w: cycle %d job %s failed with exit code %d: %s", errJobExit, cycleNum, jobID, exitCode, jobResp.Error)
 					}
 				}
 			}

@@ -299,6 +299,7 @@ def append_trial_summary(
     create_actor_successes: int | None = None
     delete_actor_requests = 0
     retired_task_requests = 0
+    revert_actor_successes = 0
     if stats_csv.exists():
         try:
             with open(stats_csv, encoding="utf-8") as f:
@@ -320,6 +321,8 @@ def append_trial_summary(
                         delete_actor_requests = requests
                     elif name == "TaskWallClock":
                         retired_task_requests = requests
+                    elif name == "RevertActor":
+                        revert_actor_successes = max(requests - failures, 0)
                     key = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name)
                     key = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", key)
                     key = re.sub(r"[^a-z0-9]+", "_", key.lower()).strip("_")
@@ -330,6 +333,7 @@ def append_trial_summary(
             create_actor_successes = None
             delete_actor_requests = 0
             retired_task_requests = 0
+            revert_actor_successes = 0
     else:
         _log(logs, f"Notice: {stats_csv} not found; failure ratios unknown")
 
@@ -344,11 +348,13 @@ def append_trial_summary(
     # fails or broken actors are deleted during the run. When the test records
     # CreateActor in stats.csv, cap by the actors still alive at the end of the
     # run (stats.csv is written before boomer's shutdown DeleteActor sweep).
-    # In sweperf, each completed TaskWallClock retires its actor with
-    # DeleteActor before starting a fresh one, so only unretired deletes count
-    # as failed/wedged actors.
+    # In sweperf recreate mode, each completed TaskWallClock retires its actor
+    # with DeleteActor before starting a fresh one. In revert mode, a
+    # successful RevertActor reuses the actor without deleting it, so subtract
+    # RevertActor successes before subtracting retired deletes.
     if create_actor_successes is not None:
-        unretired_deletes = max(delete_actor_requests - retired_task_requests, 0)
+        retired_deletes = max(retired_task_requests - revert_actor_successes, 0)
+        unretired_deletes = max(delete_actor_requests - retired_deletes, 0)
         live_actors = max(create_actor_successes - unretired_deletes, 0)
         peak_actors = min(peak_actors, live_actors)
 

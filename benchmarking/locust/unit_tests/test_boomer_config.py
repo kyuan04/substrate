@@ -14,10 +14,13 @@
 
 """Unit tests for common/boomer_config.py."""
 
+import contextlib
 import json
 import sys
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -84,6 +87,80 @@ class TestBoomerConfig(unittest.TestCase):
         parsed = json.loads(raw)
         self.assertEqual(parsed["target_rps"], 200.0)
         self.assertEqual(parsed["burst_size"], 50)
+
+    def test_build_config_json_sweperf_episode_reset(self):
+        raw = boomer_config.build_config_json([
+            "--sweperf-episode-reset=revert",
+            "--lifecycle-mode=none",
+        ])
+        parsed = json.loads(raw)
+        self.assertEqual(parsed["sweperf_episode_reset"], "revert")
+        self.assertEqual(parsed["lifecycle_mode"], "none")
+
+        raw_recreate = boomer_config.build_config_json([
+            "--sweperf-episode-reset",
+            "recreate",
+        ])
+        self.assertEqual(
+            json.loads(raw_recreate)["sweperf_episode_reset"], "recreate"
+        )
+
+        # Unset flags are omitted so boomer keeps its default.
+        raw_omitted = boomer_config.build_config_json([
+            "--sweperf-template=sweperf-astropy-7336",
+        ])
+        self.assertNotIn("sweperf_episode_reset", json.loads(raw_omitted))
+
+    def test_web_ui_flags_registered_for_sweperf_revert(self):
+        class RecordingParser:
+            def __init__(self):
+                self.args = {}
+
+            def add_argument(self, flag, **kwargs):
+                self.args[flag] = kwargs
+
+        # Allow running with stdlib unittest when locust is not installed.
+        stubs = {}
+        if "locust" not in sys.modules:
+            try:
+                import locust  # noqa: F401
+            except ModuleNotFoundError:
+                locust_mod = types.ModuleType("locust")
+                locust_mod.events = types.SimpleNamespace(
+                    init_command_line_parser=types.SimpleNamespace(
+                        add_listener=lambda fn: fn
+                    )
+                )
+                arg_mod = types.ModuleType("locust.argument_parser")
+                arg_mod.LocustArgumentParser = object
+                stubs = {
+                    "locust": locust_mod,
+                    "locust.argument_parser": arg_mod,
+                }
+
+        ctx = (
+            mock.patch.dict(sys.modules, stubs)
+            if stubs
+            else contextlib.nullcontext()
+        )
+        with ctx:
+            from common import lifecycle_mode, sweperf_config
+
+            parser = RecordingParser()
+            lifecycle_mode.add_lifecycle_mode_arguments(parser)
+            sweperf_config.add_sweperf_arguments(parser)
+
+        lm = parser.args["--lifecycle-mode"]
+        self.assertIs(lm["include_in_web_ui"], True)
+        self.assertEqual(lm["env_var"], "LOCUST_LIFECYCLE_MODE")
+        self.assertEqual(lm["choices"], ["sync", "async", "none"])
+        self.assertEqual(lm["default"], "async")
+
+        er = parser.args["--sweperf-episode-reset"]
+        self.assertIs(er["include_in_web_ui"], True)
+        self.assertEqual(er["env_var"], "LOCUST_SWEPERF_EPISODE_RESET")
+        self.assertEqual(er["choices"], ["recreate", "revert"])
+        self.assertEqual(er["default"], "recreate")
 
 
 if __name__ == "__main__":

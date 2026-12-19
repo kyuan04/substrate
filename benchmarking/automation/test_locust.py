@@ -17,6 +17,7 @@ python3 benchmarking/automation/test_locust.py"""
 
 import contextlib
 import io
+import json
 import os
 import sys
 import tempfile
@@ -180,6 +181,98 @@ class TestsYamlTest(unittest.TestCase):
         with open(path) as f:
             tests = yaml.safe_load(f)["tests"]
         orchestrator.validate_and_normalize_tests(tests)
+
+
+class TestsSweperfRlYamlTest(unittest.TestCase):
+    PATH = REPO_ROOT / "benchmarking/automation/tests_sweperf_rl.yaml"
+
+    def setUp(self):
+        cwd = os.getcwd()
+        os.chdir(REPO_ROOT)
+        self.addCleanup(os.chdir, cwd)
+        patcher = mock.patch.dict(sys.modules, {"locust": None})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _load(self):
+        with open(self.PATH, encoding="utf-8") as f:
+            return yaml.safe_load(f)
+
+    def test_entries_validate_and_cover_both_runtimes(self):
+        doc = self._load()
+        self.assertIsInstance(doc, dict)
+        self.assertEqual(set(doc.keys()), {"tests"})
+        tests = doc["tests"]
+        self.assertIsInstance(tests, list)
+        self.assertTrue(tests)
+
+        orchestrator.validate_and_normalize_tests(tests)
+
+        by_runtime: dict[str, list[dict]] = {}
+        for test in tests:
+            with self.subTest(test=test["name"]):
+                self.assertTrue(test["name"].startswith("sweperf_rl_"))
+                self.assertEqual(test["type"], "locust")
+                self.assertEqual(test["targetCluster"], "dev")
+                self.assertEqual(test["file"], "/app/tests/sweperf.py")
+                self.assertGreaterEqual(int(test["workerWaitTimeout"]), 900)
+                # Ensure runner --test-entry JSON serialization succeeds.
+                json.dumps(test)
+                locust.check_workloads(test)
+                by_runtime.setdefault(test["sandboxClass"], []).append(test)
+
+        self.assertEqual(set(by_runtime.keys()), {"gvisor", "microvm"})
+        for runtime, entries in by_runtime.items():
+            with self.subTest(runtime=runtime):
+                self.assertEqual(entries[0]["users"], 1)
+                self.assertTrue(any(e["users"] > 1 for e in entries[1:]))
+
+    def test_workloads_install_order(self):
+        for test in self._load()["tests"]:
+            order = []
+            with self.subTest(test=test["name"]), \
+                 mock.patch.object(workers, "install", side_effect=lambda *_: order.append("workers.install")), \
+                 mock.patch.object(sweperf, "install", side_effect=lambda cfg: order.append(("sweperf.install", cfg))):
+                locust.workloads(test)
+            self.assertEqual(order, [
+                "workers.install",
+                ("sweperf.install", {
+                    "tasks": ["astropy-7336"],
+                    "template": "sweperf-astropy-7336",
+                    "workerWaitTimeout": int(test["workerWaitTimeout"]),
+                }),
+            ])
+
+    def test_from_test_ordering_and_runtime_match(self):
+        seen_tests: dict[str, dict] = {}
+        for test in self._load()["tests"]:
+            tname = test["name"]
+            evals = test.get("evaluations", [])
+            eval_names = [e["name"] for e in evals]
+            if test["users"] == 1:
+                self.assertEqual(eval_names, ["envelope_health"], tname)
+            else:
+                self.assertEqual(eval_names, ["goodput_relaxed", "goodput_strict", "envelope_health"], tname)
+
+            from_tests = []
+            for ev in evals:
+                for var in ev.get("variables", []):
+                    if var.get("source") != "cel":
+                        continue
+                    for inp in var.get("source_cfg", {}).get("inputs", []):
+                        if "from_test" not in inp:
+                            continue
+                        ref = inp["from_test"]
+                        from_tests.append(ref)
+                        self.assertIn(ref, seen_tests, f"{tname}: from_test {ref!r} must precede {tname!r}")
+                        self.assertEqual(
+                            seen_tests[ref]["sandboxClass"],
+                            test["sandboxClass"],
+                            f"{tname}: from_test {ref!r} runtime mismatch",
+                        )
+            if test["users"] > 1:
+                self.assertTrue(from_tests, f"{tname}: multi-user entry must reference a 1-user baseline")
+            seen_tests[tname] = test
 
 
 class ValidateWorkersTest(unittest.TestCase):

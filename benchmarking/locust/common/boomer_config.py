@@ -76,6 +76,7 @@ _FLAGS = {
     "--sweperf-num-cycles": int,
     "--sweperf-poll-interval-ms": int,
     "--sweperf-resume-retry-budget": float,
+    "--sweperf-episode-reset": str,
     "--agentsession-script": str,
     "--agentsession-script-file": str,
     "--agentsession-think-scale": float,

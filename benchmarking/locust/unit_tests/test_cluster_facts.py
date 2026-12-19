@@ -517,6 +517,52 @@ class ClusterFactsTest(unittest.TestCase):
         self.assertEqual(m["actors_per_node"], "100.0")
         self.assertEqual(m["actors_per_pod_p50"], "1.0")
 
+        # sweperf revert mode reuses actors across episodes without DeleteActor.
+        stats_revert_ok = (STATS_HEADER
+                           + "grpc,CreateActor,100,0\n"
+                           + "grpc,RevertActor,5000,0\n"
+                           + "grpc,RevertActor_rtt,5000,0\n"
+                           + "actor,TaskWallClock,5000,0\n"
+                           + ",Aggregated,15100,0\n")
+        with tempfile.TemporaryDirectory() as td:
+            m = summarize(metal_facts, td, stats_revert_ok, users=100,
+                          user_counts=[50, 100, 100])["measurements"]
+        self.assertEqual(m["actors_per_node"], "100.0")
+        self.assertEqual(m["actors_per_pod_p50"], "1.0")
+        self.assertEqual(m["revert_actor_failure_ratio"], "0.0")
+
+        # 50 healthy VUs complete 500 reverted episodes while 50 failing VUs
+        # delete 500 broken actors after CreateActor. RevertActor successes do
+        # not offset those deletes, leaving 50 live actors.
+        stats_revert_partial = (STATS_HEADER
+                                + "grpc,CreateActor,550,0\n"
+                                + "grpc,DeleteActor,500,0\n"
+                                + "grpc,RevertActor,500,0\n"
+                                + "grpc,RevertActor_rtt,500,0\n"
+                                + "actor,TaskWallClock,500,0\n"
+                                + ",Aggregated,2550,0\n")
+        with tempfile.TemporaryDirectory() as td:
+            m = summarize(metal_facts, td, stats_revert_partial, users=100,
+                          user_counts=[50, 100, 100])["measurements"]
+        self.assertEqual(m["actors_per_node"], "50.0")
+        self.assertEqual(m["actors_per_pod_p50"], "0.5")
+
+        # 5 failed RevertActor calls retire their actors with DeleteActor.
+        # VUs mid-replacement at run end (3 recreated, 2 in flight) still count.
+        stats_revert_replace = (STATS_HEADER
+                                + "grpc,CreateActor,103,0\n"
+                                + "grpc,DeleteActor,5,0\n"
+                                + "grpc,RevertActor,500,5\n"
+                                + "grpc,RevertActor_rtt,500,5\n"
+                                + "actor,TaskWallClock,500,5\n"
+                                + ",Aggregated,1608,15\n")
+        with tempfile.TemporaryDirectory() as td:
+            m = summarize(metal_facts, td, stats_revert_replace, users=100,
+                          user_counts=[50, 100, 100])["measurements"]
+        self.assertEqual(m["actors_per_node"], "100.0")
+        self.assertEqual(m["actors_per_pod_p50"], "1.0")
+        self.assertEqual(m["revert_actor_failure_ratio"], "0.01")
+
     def test_worker_pod_snapshot(self):
         api = fake_api(ns_pods=[
             worker_pod("a", restarts=2, last="OOMKilled"),

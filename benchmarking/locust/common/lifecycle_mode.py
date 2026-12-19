@@ -20,13 +20,14 @@ from locust.argument_parser import LocustArgumentParser
 
 @events.init_command_line_parser.add_listener
 def add_lifecycle_mode_arguments(parser: LocustArgumentParser) -> None:
-    group = parser.add_argument_group("Lifecycle Mode")
-    group.add_argument(
+    parser.add_argument(
         "--lifecycle-mode",
         type=str,
         default="async",
         choices=["sync", "async", "none"],
+        env_var="LOCUST_LIFECYCLE_MODE",
         help="Lifecycle mode: 'sync' uses synchronous SuspendActor (uploads snapshot before returning); "
         "'async' uses asynchronous SuspendActor (uploads snapshot in background); "
         "'none' keeps actors resident in memory between steps (default: async)",
+        include_in_web_ui=True,
     )
